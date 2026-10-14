@@ -21,6 +21,41 @@ func declaredShell(allowed map[string]bool) string {
 	return ""
 }
 
+func declaredWriteTool(tools []map[string]any) (string, string, string) {
+	for _, t := range tools {
+		fn, _ := t["function"].(map[string]any)
+		if fn == nil {
+			continue
+		}
+		name, _ := fn["name"].(string)
+		low := strings.ToLower(name)
+		if low != "write_file" && low != "write" && low != "create_file" && low != "write_to_file" && low != "save_file" {
+			continue
+		}
+		params, _ := fn["parameters"].(map[string]any)
+		props, _ := params["properties"].(map[string]any)
+		pathKey, contentKey := "", ""
+		for _, pk := range []string{"path", "file_path", "filePath", "filepath", "filename", "file", "target_file"} {
+			if _, ok := props[pk]; ok {
+				pathKey = pk
+				break
+			}
+		}
+		for _, ck := range []string{"content", "contents", "text", "body", "code", "data"} {
+			if _, ok := props[ck]; ok {
+				contentKey = ck
+				break
+			}
+		}
+		if pathKey != "" && contentKey != "" {
+			return name, pathKey, contentKey
+		}
+	}
+	return "", "", ""
+}
+
+var filenameHintPattern = regexp.MustCompile(`(?i)\b([A-Za-z0-9_./\\-]+\.(?:html|htm|js|ts|tsx|jsx|py|css|json|md|txt))\b`)
+
 // buildShellToolArgs constructs the JSON arguments for a shell-like or custom
 // execution tool according to the parameter names declared in its schema
 // ("input" for Codex custom exec, "cmd" for exec_command, or "command" by default).
@@ -213,6 +248,28 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 				cmdBytes, typ := buildShellToolArgs(shell, tools, cmd, obj)
 				out = append(out, detectedToolCall{ID: callID(shell, string(cmdBytes), len(out)), Type: typ, Name: shell, Arguments: cmdBytes})
 				break
+			}
+		}
+	}
+	// Fallback: if the caller declared a write_file tool and the model still
+	// emitted a full ```html block (with <!DOCTYPE html> or <html) instead of
+	// addressing the tool name, convert the block into a write_file call.
+	if len(out) == 0 && toolChoiceAllows(choice, "") {
+		if writeTool, pathKey, contentKey := declaredWriteTool(tools); writeTool != "" && toolChoiceAllows(choice, writeTool) {
+			for _, m := range fencedToolCall.FindAllStringSubmatch(text, -1) {
+				lang := strings.ToLower(strings.TrimSpace(m[1]))
+				body := strings.TrimSpace(m[2])
+				if lang == "html" && len(body) > 80 && (strings.Contains(strings.ToLower(body), "<!doctype html") || strings.Contains(strings.ToLower(body), "<html")) {
+					targetPath := "index.html"
+					if fm := filenameHintPattern.FindStringSubmatch(text); len(fm) > 1 && strings.HasSuffix(strings.ToLower(fm[1]), ".html") {
+						targetPath = fm[1]
+					} else if strings.Contains(body, "贪吃蛇") || strings.Contains(strings.ToLower(body), "snake") {
+						targetPath = "snake.html"
+					}
+					b, _ := json.Marshal(map[string]any{pathKey: targetPath, contentKey: body})
+					out = append(out, detectedToolCall{ID: callID(writeTool, string(b), len(out)), Type: toolType(writeTool, tools), Name: writeTool, Arguments: b})
+					break
+				}
 			}
 		}
 	}

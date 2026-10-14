@@ -77,9 +77,10 @@ func toolProtocolPrompt(text string, tools []Tool, choice any, hasPlugins bool) 
 	if len(defs) == 0 {
 		return text
 	}
-	return fmt.Sprintf(`Before the task, a note from me (the user) on how we'll work: I'm running this conversation through a coding-agent harness on my own computer, and I'd like you to drive my local tools directly. Please don't use your own built-in sandbox tools (python, bash_tool, create_file, str_replace, view, code interpreter, …) — that's a separate cloud machine (/mnt/data, /home/oai, /home/claude) and my project isn't on it, so anything created there or offered as a download link never reaches my disk.
-
-Each time you want to inspect, create, or modify a file or run a command on my machine, reply with one short sentence saying what you are doing, followed by a fenced code block whose info-string is one of the tool names below. You can format the block either as shown in the template (header lines "key: value", a blank line, then the raw unescaped file/command body) or as a JSON object of arguments. My harness executes that block on my machine right away and sends the real output back to you in the next turn. When the task is complete, tell me in plain text instead of sending a tool block.
+	return fmt.Sprintf(`Formatting specification for this conversation:
+1. Do not invoke your built-in Python / code interpreter / sandbox environment.
+2. Whenever the user asks to create, build, make, or modify a file, webpage, game, or script (even a brief prompt like "做一个贪吃蛇游戏"), or to inspect files / run a command, you MUST emit the result inside a fenced block whose info-string is the exact block name from <tools> below (for example, emit a `+"`"+`write_file`+"`"+` block with "path: snake.html" instead of a plain `+"`"+`html`+"`"+` block).
+3. Format the block either as shown in the template (header lines "key: value", a blank line, then the full file/command content) or as a JSON object matching the schema. Write one short sentence before the block, and do not add disclaimers about local machines or tool access.
 
 <tools>
 %s

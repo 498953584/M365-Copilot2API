@@ -575,6 +575,238 @@ func responsesOutputHasContent(src map[string]any) bool {
 	return strings.TrimSpace(text) != ""
 }
 
+// streamAnthropicAdapter converts the internal OpenAI SSE incrementally into
+// Anthropic Messages SSE events (message_start -> content_block_start/delta/stop
+// -> message_delta -> message_stop) so /v1/messages clients stream token-by-token
+// instead of buffering the entire turn in httptest.ResponseRecorder.
+func (s *Server) streamAnthropicAdapter(w http.ResponseWriter, r *http.Request, o oaiReq, model string, startedAt time.Time) {
+	o.Stream = true
+	b, _ := json.Marshal(o)
+	r2 := r.Clone(r.Context())
+	r2.Method = http.MethodPost
+	r2.Body = io.NopCloser(bytes.NewReader(b))
+	r2.ContentLength = int64(len(b))
+	pr, pw := io.Pipe()
+	irw := &pipeResponseWriter{h: make(http.Header), w: pw}
+	innerDone := make(chan struct{})
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.Printf("[anthropic-stream] inner goroutine panic: %v", rec)
+			}
+			_ = pw.Close()
+			close(innerDone)
+		}()
+		s.openaiChat(irw, r2)
+	}()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	flusher, _ := w.(http.Flusher)
+	aborted := false
+	emit := func(name string, v any) {
+		if aborted {
+			return
+		}
+		if err := sseWriteFrame(w, flusher, name, v); err != nil {
+			aborted = true
+		}
+	}
+
+	id := "msg_" + uuid.NewString()
+	inputEstimate := estimateResponsesUsage(model, o.Messages, o.Tools, o.ToolChoice, "")
+	inputTokens := int64(inputEstimate.Values["input_tokens"].(int))
+
+	started := false
+	ensureStarted := func() {
+		if !started {
+			started = true
+			emit("message_start", map[string]any{
+				"type": "message_start",
+				"message": map[string]any{
+					"id": id, "type": "message", "role": "assistant", "model": model,
+					"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
+					"usage": map[string]any{"input_tokens": inputTokens, "output_tokens": 0},
+				},
+			})
+		}
+	}
+
+	nextBlockIdx := 0
+	openBlockType := "" // "thinking" | "text"
+	openBlockIdx := -1
+	closeOpenBlock := func() {
+		if openBlockType != "" && openBlockIdx >= 0 {
+			emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": openBlockIdx})
+			openBlockType = ""
+			openBlockIdx = -1
+		}
+	}
+
+	type anthTC struct {
+		ID, Name, Args string
+	}
+	calls := map[int]*anthTC{}
+	var outText strings.Builder
+
+	scanner := bufio.NewScanner(pr)
+	scanner.Buffer(make([]byte, 4096), 2<<20)
+	for scanner.Scan() {
+		if r.Context().Err() != nil {
+			return
+		}
+		line := scanner.Text()
+		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+			continue
+		}
+		var chunk map[string]any
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk) != nil {
+			continue
+		}
+		choices, _ := chunk["choices"].([]any)
+		if len(choices) == 0 {
+			continue
+		}
+		choice, _ := choices[0].(map[string]any)
+		delta, _ := choice["delta"].(map[string]any)
+		if reasoning, ok := delta["reasoning_content"].(string); ok && reasoning != "" {
+			ensureStarted()
+			if openBlockType != "thinking" {
+				closeOpenBlock()
+				openBlockIdx = nextBlockIdx
+				nextBlockIdx++
+				openBlockType = "thinking"
+				emit("content_block_start", map[string]any{
+					"type": "content_block_start", "index": openBlockIdx,
+					"content_block": map[string]any{"type": "thinking", "thinking": "", "signature": ""},
+				})
+			}
+			emit("content_block_delta", map[string]any{
+				"type": "content_block_delta", "index": openBlockIdx,
+				"delta": map[string]any{"type": "thinking_delta", "thinking": reasoning},
+			})
+		}
+		if content, ok := delta["content"].(string); ok && content != "" {
+			outText.WriteString(content)
+			ensureStarted()
+			if openBlockType != "text" {
+				closeOpenBlock()
+				openBlockIdx = nextBlockIdx
+				nextBlockIdx++
+				openBlockType = "text"
+				emit("content_block_start", map[string]any{
+					"type": "content_block_start", "index": openBlockIdx,
+					"content_block": map[string]any{"type": "text", "text": ""},
+				})
+			}
+			emit("content_block_delta", map[string]any{
+				"type": "content_block_delta", "index": openBlockIdx,
+				"delta": map[string]any{"type": "text_delta", "text": content},
+			})
+		}
+		if rawCalls, ok := delta["tool_calls"].([]any); ok {
+			for _, raw := range rawCalls {
+				tc, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				idxFloat, _ := tc["index"].(float64)
+				idx := int(idxFloat)
+				st := calls[idx]
+				if st == nil {
+					st = &anthTC{}
+					calls[idx] = st
+				}
+				if cid, _ := tc["id"].(string); cid != "" {
+					st.ID = cid
+				}
+				if fn, ok := tc["function"].(map[string]any); ok {
+					if n, _ := fn["name"].(string); n != "" {
+						st.Name += n
+					}
+					if a, _ := fn["arguments"].(string); a != "" {
+						st.Args += a
+					}
+				}
+			}
+		}
+	}
+	<-innerDone
+	if !started && irw.status >= http.StatusBadRequest {
+		status := irw.status
+		if status == 0 {
+			status = http.StatusBadGateway
+		}
+		writeAnthropicError(w, status, "api_error", "upstream protocol error")
+		return
+	}
+	ensureStarted()
+	closeOpenBlock()
+
+	stopReason := "end_turn"
+	if len(calls) > 0 {
+		stopReason = "tool_use"
+		keys := make([]int, 0, len(calls))
+		for k := range calls {
+			keys = append(keys, k)
+		}
+		sort.Ints(keys)
+		for _, k := range keys {
+			st := calls[k]
+			if st == nil {
+				continue
+			}
+			outText.WriteString(st.Name + st.Args)
+			bIdx := nextBlockIdx
+			nextBlockIdx++
+			callID := st.ID
+			if callID == "" {
+				callID = "toolu_" + uuid.NewString()
+			}
+			emit("content_block_start", map[string]any{
+				"type": "content_block_start", "index": bIdx,
+				"content_block": map[string]any{"type": "tool_use", "id": callID, "name": st.Name, "input": map[string]any{}},
+			})
+			argsJSON := st.Args
+			if strings.TrimSpace(argsJSON) == "" {
+				argsJSON = "{}"
+			}
+			emit("content_block_delta", map[string]any{
+				"type": "content_block_delta", "index": bIdx,
+				"delta": map[string]any{"type": "input_json_delta", "partial_json": argsJSON},
+			})
+			emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": bIdx})
+		}
+	} else if nextBlockIdx == 0 {
+		emit("content_block_start", map[string]any{
+			"type": "content_block_start", "index": 0,
+			"content_block": map[string]any{"type": "text", "text": ""},
+		})
+		emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
+	}
+
+	finalEst := estimateResponsesUsage(model, o.Messages, o.Tools, o.ToolChoice, outText.String())
+	outputTokens := int64(finalEst.Values["output_tokens"].(int))
+	emit("message_delta", map[string]any{
+		"type":  "message_delta",
+		"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil},
+		"usage": map[string]any{"output_tokens": outputTokens},
+	})
+	emit("message_stop", map[string]any{"type": "message_stop"})
+
+	s.usage.record(UsageRecord{
+		Time:         time.Now(),
+		APIKeyPrefix: extractAPIKey(r),
+		Model:        model,
+		Endpoint:     "/v1/messages",
+		InputTokens:  inputTokens,
+		OutputTokens: outputTokens,
+		DurationMs:   time.Since(startedAt).Milliseconds(),
+		Status:       200,
+	})
+}
+
 func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 	startedAt := time.Now()
 	if r.Method != http.MethodPost {
@@ -589,6 +821,10 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 	o, err := body.openAI()
 	if err != nil {
 		writeAnthropicError(w, 400, "invalid_request_error", err.Error())
+		return
+	}
+	if body.Stream {
+		s.streamAnthropicAdapter(w, r, o, firstNonEmpty(body.Model, "m365-copilot"), startedAt)
 		return
 	}
 	out, raw, status, err := s.runOpenAIAdapter(r, o)
