@@ -9,16 +9,66 @@ import (
 var fencedToolCall = regexp.MustCompile("(?s)```([A-Za-z0-9_-]+)\\s*\\n(.*?)\\n```")
 
 // declaredShell returns the shell-ish tool name the client actually
-// declared (bash/sh/shell/powershell/cmd), or "" if none. Forcing an
-// undeclared bash call on clients that don't support it (issue #12) makes
-// them error out and loop, so conversion only happens for declared tools.
+// declared (Bash/bash/sh/shell/powershell/cmd/exec...), or "" if none.
 func declaredShell(allowed map[string]bool) string {
-	for _, n := range []string{"bash", "sh", "shell", "powershell", "cmd", "exec_command", "run_command", "execute_command", "run_shell_command", "exec"} {
+	candidates := []string{"bash", "Bash", "sh", "shell", "Shell", "powershell", "PowerShell", "cmd", "exec_command", "run_command", "execute_command", "run_shell_command", "exec", "Exec"}
+	for _, n := range candidates {
 		if allowed[n] {
 			return n
 		}
 	}
+	for declared := range allowed {
+		low := strings.ToLower(declared)
+		for _, n := range candidates {
+			if low == strings.ToLower(n) {
+				return declared
+			}
+		}
+	}
 	return ""
+}
+
+// resolveDeclaredToolName maps a model-emitted fence info-string (such as
+// "write_file", "write", "read_file", "edit_file", or case variants like
+// "write" vs "Write") to the exact tool name declared by the client.
+func resolveDeclaredToolName(name string, allowed map[string]bool) (string, bool) {
+	if allowed[name] {
+		return name, true
+	}
+	low := strings.ToLower(strings.TrimSpace(name))
+	for declared := range allowed {
+		if strings.ToLower(declared) == low {
+			return declared, true
+		}
+	}
+	aliasGroups := [][]string{
+		{"write", "write_file", "create_file", "write_to_file", "save_file"},
+		{"read", "read_file", "view_file", "cat_file"},
+		{"edit", "edit_file", "str_replace", "replace_in_file"},
+		{"glob", "find_files", "list_files"},
+		{"grep", "search_files", "ripgrep"},
+	}
+	for _, group := range aliasGroups {
+		inGroup := false
+		for _, g := range group {
+			if low == g {
+				inGroup = true
+				break
+			}
+		}
+		if !inGroup {
+			continue
+		}
+		for declared := range allowed {
+			dLow := strings.ToLower(declared)
+			for _, g := range group {
+				if dLow == g {
+					return declared, true
+				}
+			}
+		}
+	}
+	return "", false
 }
 
 func declaredWriteTool(tools []map[string]any) (string, string, string) {
@@ -97,6 +147,29 @@ var bodyParamOrder = []string{
 	"content", "contents", "command", "cmd", "code", "body", "script", "text", "input", "patch", "query", "data",
 }
 
+// matchDeclaredPropKey resolves a header key written by the model (e.g. "path")
+// to the property name declared in the tool's schema (e.g. "file_path").
+func matchDeclaredPropKey(key string, props map[string]any, bodyParam string) (string, bool) {
+	if _, ok := props[key]; ok && key != bodyParam {
+		return key, true
+	}
+	low := strings.ToLower(key)
+	for k := range props {
+		if k != bodyParam && strings.ToLower(k) == low {
+			return k, true
+		}
+	}
+	pathAliases := map[string]bool{"path": true, "file_path": true, "filepath": true, "filename": true, "file": true, "target_file": true}
+	if pathAliases[low] {
+		for _, cand := range []string{"file_path", "path", "filePath", "filepath", "filename", "file", "target_file"} {
+			if _, ok := props[cand]; ok && cand != bodyParam {
+				return cand, true
+			}
+		}
+	}
+	return "", false
+}
+
 // parseHeaderBodyToolArgs parses the escaping-free fenced tool format:
 //
 //	path: D:\test_projects\m365\snake\snake.html
@@ -130,6 +203,8 @@ func parseHeaderBodyToolArgs(toolName string, tools []map[string]any, raw string
 			bodyParam = k
 		}
 	}
+	raw = strings.TrimPrefix(raw, "\r\n")
+	raw = strings.TrimPrefix(raw, "\n")
 	lines := strings.Split(raw, "\n")
 	out := map[string]any{}
 	i := 0
@@ -145,13 +220,14 @@ func parseHeaderBodyToolArgs(toolName string, tools []map[string]any, raw string
 		}
 		key := strings.TrimSpace(line[:colon])
 		val := strings.TrimSpace(line[colon+1:])
-		if _, declared := props[key]; !declared || key == bodyParam {
+		mappedKey, ok := matchDeclaredPropKey(key, props, bodyParam)
+		if !ok {
 			break
 		}
 		val = strings.Trim(val, `"'`)
-		out[key] = val
+		out[mappedKey] = val
 	}
-	rest := strings.Join(lines[i:], "\n")
+	rest := strings.TrimRight(strings.Join(lines[i:], "\n"), "\r\n")
 	if bodyParam != "" && (len(out) > 0 || len(props) == 1) {
 		out[bodyParam] = rest
 	}
@@ -170,9 +246,10 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 		args := strings.TrimSpace(m[2])
 		var v any
 		_ = json.Unmarshal([]byte(args), &v)
+		lowName := strings.ToLower(name)
 		// Auto-convert bash/shell/exec code blocks to tool calls, but only when
 		// the client declared a shell tool.
-		if name == "bash" || name == "sh" || name == "shell" || name == "powershell" || name == "cmd" || name == "exec" || name == "exec_command" || name == "run_command" {
+		if lowName == "bash" || lowName == "sh" || lowName == "shell" || lowName == "powershell" || lowName == "pwsh" || lowName == "cmd" || lowName == "exec" || lowName == "exec_command" || lowName == "run_command" {
 			converted := name
 			if !allowed[name] {
 				if shell == "" {
@@ -202,9 +279,11 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 			}
 			continue
 		}
-		if !allowed[name] || !toolChoiceAllows(choice, name) {
+		resolvedName, isAllowed := resolveDeclaredToolName(name, allowed)
+		if !isAllowed || !toolChoiceAllows(choice, resolvedName) {
 			continue
 		}
+		name = resolvedName
 		if v == nil {
 			if hb, ok := parseHeaderBodyToolArgs(name, tools, m[2]); ok {
 				b, _ := json.Marshal(hb)
@@ -218,6 +297,12 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 				out = append(out, detectedToolCall{ID: callID(name, string(b), len(out)), Type: "custom", Name: name, Arguments: b})
 			}
 			continue
+		}
+		if obj, ok := v.(map[string]any); ok {
+			if fn := toolFunction(name, tools); fn != nil {
+				normalizeToolArgsForSchema(obj, fn)
+				v = obj
+			}
 		}
 		b, _ := json.Marshal(v)
 		out = append(out, detectedToolCall{ID: callID(name, string(b), len(out)), Type: toolType(name, tools), Name: name, Arguments: b})
