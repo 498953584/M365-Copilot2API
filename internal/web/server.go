@@ -23,7 +23,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -203,6 +202,7 @@ type ToolCallRecord struct {
 type RespNode struct {
 	At        time.Time                  `json:"at"`
 	Messages  []oaiMsg                   `json:"messages"`
+	Tools     []chathub.Tool             `json:"tools,omitempty"`
 	ToolCalls map[string]*ToolCallRecord `json:"tool_calls,omitempty"`
 	Version   int64                      `json:"version"`
 	Consumed  bool                       `json:"consumed"`
@@ -2491,66 +2491,16 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// tool preamble here: a request may contain tools in its schema while still
 	// being an ordinary text question.
 	// Streaming requests must not wait for the synchronous tool router. This
-	// path forwards ordinary upstream text deltas immediately; tool routing for
-	// non-streaming requests remains below until the event-level tool protocol
-	// is available end-to-end.
-	if planningMode == "router" && body.Stream && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
-		// Preserve the existing validated tool router for streaming tool turns.
-		// Only fall through to text streaming when the router explicitly selects
-		// no tool; this prevents a natural-language preamble from becoming a
-		// completed assistant turn with the actual call lost.
-		// Always pass the full prompt (not the incremental answerPrompt slice)
-		// because the router runs in a fresh throwaway conversation with no
-		// prior cloud history, and scope evidence/dedup to activeLedger so
-		// earlier turns do not block re-reading files or hijack the reply.
-		routeContextPrompt := prompt
-		if len(activeLedger.Completed) > 0 || len(activeLedger.Pending) > 0 {
-			routeContextPrompt += "\n" + activeLedger.RouterContext()
-		}
-		routePrompt := modelToolRouterPrompt(routeContextPrompt, toolMaps, body.ToolChoice)
-		log.Printf("[req-trace] id=%s stage=router_start prompt_len=%d", requestID, len(routePrompt))
-		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: routePrompt, Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableCodeInterpreter: true})
-		log.Printf("[req-trace] id=%s stage=router_return elapsed_ms=%d err=%t", requestID, time.Since(startedAt).Milliseconds(), routeErr != nil)
-		// Router turns run in a throwaway cloud conversation that is never
-		// reused by the answer turn; delete it so the conversation list does
-		// not accumulate one entry per routed request.
-		if routeErr == nil && routeRes.ConversationID != "" {
-			s.dropTransientConversation(routeRes.ConversationID)
-		}
-		if routeErr != nil {
-			log.Printf("[tool-router] failed account=%s err=%v", acc.ID, routeErr)
-			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "tool router: "+routeErr.Error())
-			return
-		}
-		calls, parsed := parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
-		calls = filterCompletedCalls(calls, activeLedger)
-		calls, _ = validateCalls("router", calls)
-		if !parsed {
-			repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, chathub.Request{Text: `Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Use {"calls":[]} if no tool is needed. OUTPUT:\n` + compactToolResult(routeRes.Text, 6000), Tone: tone, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario, DisableCodeInterpreter: true})
-			if repairErr == nil && repairRes.ConversationID != "" {
-				s.dropTransientConversation(repairRes.ConversationID)
-			}
-			if repairErr == nil {
-				calls, parsed = parseModelToolDecision(repairRes.Text, toolMaps, body.ToolChoice)
-				calls = filterCompletedCalls(calls, activeLedger)
-				calls, _ = validateCalls("router", calls)
-			}
-		}
-		if parsed && len(calls) > 0 {
-			scope := fmt.Sprintf("%d:%v:stream", len(body.Messages), completedCallIDs(activeLedger))
-			for i := range calls {
-				calls[i].ID = scopedCallID(calls[i].Name, string(calls[i].Arguments), i, scope)
-			}
-			calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
-			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
-				calls = calls[:1]
-			}
-			_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), true, body.shouldSendStreamUsage(), calls, routeRes)
-			return
-		}
-	}
+	// path forwards ordinary upstream text deltas immediately while injecting
+	// the <tools> fenced protocol into answerReq so tool calls are emitted
+	// inline and captured by fenceStream + fencedToolCalls without a 1–2 minute
+	// blocking pre-flight turn.
 	if body.Stream {
 		answerReq := buildAnswerRequest(answerPrompt, tone, body, activeLedger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+		if len(body.Tools) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
+			answerReq.Tools = body.Tools
+			answerReq.ToolChoice = body.ToolChoice
+		}
 		answerReq.DisableWebSearch = disableWebSearch
 		answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 		answerPrompt = answerReq.Text
@@ -2638,14 +2588,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				return nil
 			}
 			text.WriteString(ev.Text)
-			// Detect fenced code blocks (tool calls) that must not be emitted as text.
-			// They will be caught by fencedToolCalls after the stream completes.
-			if strings.Contains(pending.String()+ev.Text, "```bash") || strings.Contains(pending.String()+ev.Text, "\"command\"") {
-				pending.WriteString(ev.Text)
-				return nil
-			}
 			// Hold back only a fence that is a real tool call; an ordinary code
-			// block is released in place so reply order is preserved.
+			// block or prose is released immediately and in order so the user
+			// sees step-by-step streaming output.
 			hold := func(fence string) bool {
 				return len(fencedToolCalls(fence, toolMaps, body.ToolChoice)) > 0
 			}
@@ -2687,35 +2632,15 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 						return nil
 					}
 					text.WriteString(ev.Text)
-					pending.WriteString(ev.Text)
-					v := pending.String()
-					if strings.Contains(v, "```bash") || strings.Contains(v, "\"command\"") {
-						return nil
+					hold := func(fence string) bool {
+						return len(fencedToolCalls(fence, toolMaps, body.ToolChoice)) > 0
 					}
-					if i := strings.Index(v, "```"); i >= 0 {
-						if err := emitText(v[:i]); err != nil {
-							return err
-						}
-						pending.Reset()
-						pending.WriteString(v[i:])
-						return nil
+					emitted, held := fenceStream(pending.String(), ev.Text, 3, hold)
+					if err := emitText(emitted); err != nil {
+						return err
 					}
-					if runeCount := utf8.RuneCountInString(v); runeCount > 8 {
-						cut := 0
-						seen := 0
-						for i := range v {
-							if seen == runeCount-8 {
-								cut = i
-								break
-							}
-							seen++
-						}
-						if err := emitText(v[:cut]); err != nil {
-							return err
-						}
-						pending.Reset()
-						pending.WriteString(v[cut:])
-					}
+					pending.Reset()
+					pending.WriteString(held)
 					return nil
 				})
 				cancel2()
@@ -2769,35 +2694,15 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 						return nil
 					}
 					text.WriteString(ev.Text)
-					pending.WriteString(ev.Text)
-					v := pending.String()
-					if strings.Contains(v, "```bash") || strings.Contains(v, "\"command\"") {
-						return nil
+					hold := func(fence string) bool {
+						return len(fencedToolCalls(fence, toolMaps, body.ToolChoice)) > 0
 					}
-					if i := strings.Index(v, "```"); i >= 0 {
-						if err := emitText(v[:i]); err != nil {
-							return err
-						}
-						pending.Reset()
-						pending.WriteString(v[i:])
-						return nil
+					emitted, held := fenceStream(pending.String(), ev.Text, 3, hold)
+					if err := emitText(emitted); err != nil {
+						return err
 					}
-					if runeCount := utf8.RuneCountInString(v); runeCount > 8 {
-						cut := 0
-						seen := 0
-						for i := range v {
-							if seen == runeCount-8 {
-								cut = i
-								break
-							}
-							seen++
-						}
-						if err := emitText(v[:cut]); err != nil {
-							return err
-						}
-						pending.Reset()
-						pending.WriteString(v[cut:])
-					}
+					pending.Reset()
+					pending.WriteString(held)
 					return nil
 				})
 				if err2 == nil {
@@ -2872,6 +2777,11 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		if len(rawCalls) == 0 {
 			rawCalls = fencedToolCalls(text.String(), toolMaps, body.ToolChoice)
 		}
+		if len(rawCalls) == 0 {
+			if parsedCalls, ok := parseModelToolDecision(text.String(), toolMaps, body.ToolChoice); ok && len(parsedCalls) > 0 {
+				rawCalls = parsedCalls
+			}
+		}
 		calls, rejected := validateCalls("stream", rawCalls)
 		toolResult := chathub.Result{Text: text.String()}
 		if len(calls) == 0 && rejected > 0 {
@@ -2898,6 +2808,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if len(calls) > 0 {
+			if flushedReasoning := reasoningFilter.Flush(); flushedReasoning != "" {
+				_ = emitReasoning(flushedReasoning)
+			}
 			log.Printf("[req-trace] id=%s stage=tool_calls_detected count=%d names=%v", requestID, len(calls), func() []string {
 				var n []string
 				for _, c := range calls {
@@ -2923,6 +2836,14 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		if err := emitText(pending.String()); err != nil {
 			log.Printf("[req-trace] id=%s stage=stream_write err=%v", requestID, err)
 			return
+		}
+		if flushed := identityFilter.Flush(); flushed != "" {
+			delta := map[string]any{"content": flushed}
+			if first {
+				delta["role"] = "assistant"
+				first = false
+			}
+			_ = sw.data(mustJSON(map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}))
 		}
 		if err := emitReasoning(reasoningFilter.Flush()); err != nil {
 			log.Printf("[req-trace] id=%s stage=stream_write_reasoning err=%v", requestID, err)

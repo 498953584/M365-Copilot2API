@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"m365-copilot2api/internal/chathub"
+
 	"github.com/google/uuid"
 )
 
@@ -314,6 +316,7 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 	sessionID := responseSessionID(r)
 	nsKey := responseNamespace(tenant, sessionID)
 	stored := append([]oaiMsg(nil), o.Messages...)
+	storedTools := append([]chathub.Tool(nil), o.Tools...)
 	var storedToolCalls []map[string]any
 	if len(calls) > 0 {
 		keys := make([]int, 0, len(calls))
@@ -346,7 +349,7 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 		bucket = map[string]*RespNode{}
 		s.responseMessages[nsKey] = bucket
 	}
-	bucket[id] = &RespNode{At: time.Now(), Messages: stored, ToolCalls: toolCallsMap, Version: 1, Consumed: false, Tenant: tenant, SessionID: sessionID}
+	bucket[id] = &RespNode{At: time.Now(), Messages: stored, Tools: storedTools, ToolCalls: toolCallsMap, Version: 1, Consumed: false, Tenant: tenant, SessionID: sessionID}
 	s.responseMu.Unlock()
 
 	resp := map[string]any{"id": id, "object": "response", "created_at": created, "status": "completed", "model": model, "output": output, "usage": estimate.Values, "m365": localUsageMetadata(estimate.Source)}
@@ -457,6 +460,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		prior.Version++
 		prior.Consumed = true
 		messages := append([]oaiMsg(nil), prior.Messages...)
+		priorTools := append([]chathub.Tool(nil), prior.Tools...)
 		newVersion := prior.Version
 		parentToolCount := len(prior.ToolCalls)
 		s.responseMu.Unlock()
@@ -465,6 +469,9 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 			s.debug.add(debugRecord{ID: "resp_" + uuid.NewString(), At: time.Now(), Path: "/v1/responses", Method: "POST", Status: 200, Level: "info", Gateway: map[string]any{"previous_response_id": body.PreviousResponseID, "tenantHash": tenantHashPrefix(tenant), "session": sessionHashPrefix(sessionID), "tool_ids": toolIDs, "version": newVersion, "parentToolCalls": parentToolCount, "action": "consumed"}})
 		}
 		o.Messages = append(messages, o.Messages...)
+		if len(o.Tools) == 0 && len(priorTools) > 0 {
+			o.Tools = priorTools
+		}
 	}
 	if body.Stream {
 		s.streamResponsesAdapter(w, r, o, firstNonEmpty(body.Model, "m365-copilot"))
@@ -549,7 +556,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 			}
 			delete(bucket, oldestKey)
 		}
-		bucket[publicID] = &RespNode{At: time.Now(), Messages: stored, ToolCalls: toolCallsMap, Version: 1, Consumed: false, ParentID: body.PreviousResponseID, Tenant: tenant, SessionID: sessionID}
+		bucket[publicID] = &RespNode{At: time.Now(), Messages: stored, Tools: append([]chathub.Tool(nil), o.Tools...), ToolCalls: toolCallsMap, Version: 1, Consumed: false, ParentID: body.PreviousResponseID, Tenant: tenant, SessionID: sessionID}
 		s.responseMu.Unlock()
 		log.Printf("[responses-audit] tenantHash=%s session=%s new=%s parent=%s toolCalls=%d version=1", tenantHashPrefix(tenant), sessionHashPrefix(sessionID), publicID, body.PreviousResponseID, len(toolCallsMap))
 	}
