@@ -58,6 +58,74 @@ func buildShellToolArgs(toolName string, tools []map[string]any, cmd string, ext
 	return b, typ
 }
 
+var bodyParamOrder = []string{
+	"content", "contents", "command", "cmd", "code", "body", "script", "text", "input", "patch", "query", "data",
+}
+
+// parseHeaderBodyToolArgs parses the escaping-free fenced tool format:
+//
+//	path: D:\test_projects\m365\snake\snake.html
+//
+//	<!DOCTYPE html>
+//	...
+//
+// according to the tool's declared JSON schema properties.
+func parseHeaderBodyToolArgs(toolName string, tools []map[string]any, raw string) (map[string]any, bool) {
+	fn := toolFunction(toolName, tools)
+	if fn == nil {
+		return nil, false
+	}
+	params, _ := fn["parameters"].(map[string]any)
+	if params == nil {
+		return nil, false
+	}
+	props, _ := params["properties"].(map[string]any)
+	if len(props) == 0 {
+		return nil, false
+	}
+	var bodyParam string
+	for _, cand := range bodyParamOrder {
+		if _, ok := props[cand]; ok {
+			bodyParam = cand
+			break
+		}
+	}
+	if bodyParam == "" && len(props) == 1 {
+		for k := range props {
+			bodyParam = k
+		}
+	}
+	lines := strings.Split(raw, "\n")
+	out := map[string]any{}
+	i := 0
+	for ; i < len(lines); i++ {
+		line := strings.TrimRight(lines[i], "\r")
+		if strings.TrimSpace(line) == "" {
+			i++
+			break
+		}
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			break
+		}
+		key := strings.TrimSpace(line[:colon])
+		val := strings.TrimSpace(line[colon+1:])
+		if _, declared := props[key]; !declared || key == bodyParam {
+			break
+		}
+		val = strings.Trim(val, `"'`)
+		out[key] = val
+	}
+	rest := strings.Join(lines[i:], "\n")
+	if bodyParam != "" && (len(out) > 0 || len(props) == 1) {
+		out[bodyParam] = rest
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
 func fencedToolCalls(text string, tools []map[string]any, choice any) []detectedToolCall {
 	allowed := allowedToolNames(tools)
 	shell := declaredShell(allowed)
@@ -88,6 +156,11 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 				continue
 			}
 			if v == nil && args != "" {
+				if hb, ok := parseHeaderBodyToolArgs(converted, tools, args); ok {
+					b, _ := json.Marshal(hb)
+					out = append(out, detectedToolCall{ID: callID(converted, string(b), len(out)), Type: toolType(converted, tools), Name: converted, Arguments: b})
+					continue
+				}
 				cmdBytes, typ := buildShellToolArgs(converted, tools, args, nil)
 				out = append(out, detectedToolCall{ID: callID(converted, string(cmdBytes), len(out)), Type: typ, Name: converted, Arguments: cmdBytes})
 				continue
@@ -98,6 +171,11 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 			continue
 		}
 		if v == nil {
+			if hb, ok := parseHeaderBodyToolArgs(name, tools, m[2]); ok {
+				b, _ := json.Marshal(hb)
+				out = append(out, detectedToolCall{ID: callID(name, string(b), len(out)), Type: toolType(name, tools), Name: name, Arguments: b})
+				continue
+			}
 			// Support raw-input custom tools (e.g. apply_patch) emitted as a
 			// fenced block whose body is the raw patch/input text.
 			if toolType(name, tools) == "custom" && args != "" {

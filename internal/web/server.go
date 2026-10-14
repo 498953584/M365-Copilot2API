@@ -2773,17 +2773,21 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			text.WriteString(res.Text)
 			pending.WriteString(res.Text)
 		}
+		fullCandidateText := text.String()
+		if len(res.Text) > len(fullCandidateText) {
+			fullCandidateText = res.Text
+		}
 		rawCalls := streamedTools
 		if len(rawCalls) == 0 {
-			rawCalls = fencedToolCalls(text.String(), toolMaps, body.ToolChoice)
+			rawCalls = fencedToolCalls(fullCandidateText, toolMaps, body.ToolChoice)
 		}
 		if len(rawCalls) == 0 {
-			if parsedCalls, ok := parseModelToolDecision(text.String(), toolMaps, body.ToolChoice); ok && len(parsedCalls) > 0 {
+			if parsedCalls, ok := parseModelToolDecision(fullCandidateText, toolMaps, body.ToolChoice); ok && len(parsedCalls) > 0 {
 				rawCalls = parsedCalls
 			}
 		}
 		calls, rejected := validateCalls("stream", rawCalls)
-		toolResult := chathub.Result{Text: text.String()}
+		toolResult := chathub.Result{Text: fullCandidateText}
 		if len(calls) == 0 && rejected > 0 {
 			// A native ChatHub event can contain a fabricated or empty tool name.
 			// Do not leak it to the local runner: ask the model to remap the intent

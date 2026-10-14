@@ -656,7 +656,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	// outside tracing (ported from community PR #86, commit 7ddf077).
 	skippedSnapshots := 0
 	var snapshots snapshotReconciler
-	emitSnapshot := func(snapshot string) error {
+	emitSnapshotForMsg := func(msgID, snapshot string) error {
 		if snapshot == "" {
 			return nil
 		}
@@ -672,7 +672,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		if contentPolicyDetected(snapshot) {
 			return ErrOffensiveContent
 		}
-		suffix, ok := snapshots.Apply(snapshot)
+		suffix, ok := snapshots.ApplyForMessage(msgID, snapshot)
 		if !ok {
 			if snapshots.seen {
 				skippedSnapshots++
@@ -858,8 +858,13 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 							suggestions = append(suggestions, parseSuggestedResponse(sr))
 						}
 					}
-					if w, ok := arg["writeAtCursor"].(string); ok && w != "" && !toolFrame && chTrace {
-						log.Printf("[trace:writeAtCursor] ignored redundant delta len=%d snapshot_seen=%t", len(w), snapshots.seen)
+					if w, ok := arg["writeAtCursor"].(string); ok && w != "" && !toolFrame && len(msgs) == 0 {
+						if delta, ok := snapshots.ApplyDelta(w); ok {
+							if err := emitDelta(delta); err != nil {
+								returnConn = false
+								return Result{}, err
+							}
+						}
 					}
 					if patches, ok := arg["patches"].([]any); ok {
 						for _, praw := range patches {
@@ -946,9 +951,10 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 								}
 							}
 							if author == "bot" && mt == "" && text != "" {
+								msgID, _ := m["messageId"].(string)
 								// ChatHub often sends the first visible text as a full snapshot,
 								// followed by cursor deltas. Emit only the unseen suffix.
-								if err := emitSnapshot(text); err != nil {
+								if err := emitSnapshotForMsg(msgID, text); err != nil {
 									returnConn = false
 									return Result{}, err
 								}
