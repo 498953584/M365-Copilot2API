@@ -8,10 +8,10 @@ import (
 
 var fencedToolCall = regexp.MustCompile("(?s)```([A-Za-z0-9_-]+)\\s*\\n(.*?)\\n```")
 
-// declaredShell returns the shell-ish tool name the client actually
-// declared (Bash/bash/sh/shell/powershell/cmd/exec...), or "" if none.
+// declaredShell returns the shell-ish or code-execution tool name the client
+// actually declared (Bash/bash/sh/shell/powershell/cmd/exec/code...), or "" if none.
 func declaredShell(allowed map[string]bool) string {
-	candidates := []string{"bash", "Bash", "sh", "shell", "Shell", "powershell", "PowerShell", "cmd", "exec_command", "run_command", "execute_command", "run_shell_command", "exec", "Exec"}
+	candidates := []string{"bash", "Bash", "sh", "shell", "Shell", "powershell", "PowerShell", "cmd", "exec_command", "run_command", "execute_command", "run_shell_command", "exec", "Exec", "code", "Code", "terminal"}
 	for _, n := range candidates {
 		if allowed[n] {
 			return n
@@ -42,11 +42,12 @@ func resolveDeclaredToolName(name string, allowed map[string]bool) (string, bool
 		}
 	}
 	aliasGroups := [][]string{
-		{"write", "write_file", "create_file", "write_to_file", "save_file"},
-		{"read", "read_file", "view_file", "cat_file"},
-		{"edit", "edit_file", "str_replace", "replace_in_file"},
-		{"glob", "find_files", "list_files"},
+		{"write", "write_file", "create_file", "write_to_file", "save_file", "file_write"},
+		{"read", "read_file", "view_file", "cat_file", "file_read"},
+		{"edit", "edit_file", "str_replace", "replace_in_file", "file_edit"},
+		{"glob", "find_files", "list_files", "list_dir"},
 		{"grep", "search_files", "ripgrep"},
+		{"skill", "load_skill", "use_skill"},
 	}
 	for _, group := range aliasGroups {
 		inGroup := false
@@ -69,6 +70,113 @@ func resolveDeclaredToolName(name string, allowed map[string]bool) (string, bool
 		}
 	}
 	return "", false
+}
+
+// scanTopLevelFences extracts outermost ```info\n...\n``` blocks with nesting
+// awareness (ported from cramt/m365-copilot-proxy fenced.ts), so a tool block
+// whose file/code body itself contains ``` fences is not prematurely cut off.
+type scannedFence struct {
+	info string
+	body string
+}
+
+func scanTopLevelFences(text string) []scannedFence {
+	var out []scannedFence
+	lines := strings.Split(text, "\n")
+	depth := 0
+	curInfo := ""
+	var bodyLines []string
+	for _, rawLine := range lines {
+		line := strings.TrimRight(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			rest := strings.TrimSpace(trimmed[3:])
+			if depth == 0 {
+				if !strings.Contains(rest, "`") {
+					depth = 1
+					curInfo = strings.Fields(rest + " _")[0]
+					if curInfo == "_" {
+						curInfo = ""
+					}
+					bodyLines = nil
+					continue
+				}
+			} else if rest == "" {
+				depth--
+				if depth == 0 {
+					out = append(out, scannedFence{info: curInfo, body: strings.Join(bodyLines, "\n")})
+					curInfo = ""
+					bodyLines = nil
+					continue
+				}
+			} else if !strings.Contains(rest, "`") && len(strings.Fields(rest)) == 1 {
+				depth++
+			}
+		}
+		if depth > 0 {
+			bodyLines = append(bodyLines, line)
+		}
+	}
+	return out
+}
+
+// coerceToolCallEnvelope extracts a tool call from a JSON envelope of shape
+// {"name": "<tool>", "arguments": {...}} (used by ```tool_call / ```json blocks).
+func coerceToolCallEnvelope(obj map[string]any, tools []map[string]any, allowed map[string]bool, choice any, idx int) (detectedToolCall, bool) {
+	if obj == nil {
+		return detectedToolCall{}, false
+	}
+	var rawName string
+	for _, k := range []string{"name", "tool", "tool_name", "function"} {
+		if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+			rawName = strings.TrimSpace(s)
+			break
+		}
+	}
+	if rawName == "" {
+		return detectedToolCall{}, false
+	}
+	shell := declaredShell(allowed)
+	resolved, ok := resolveDeclaredToolName(rawName, allowed)
+	if !ok {
+		low := strings.ToLower(rawName)
+		if (low == "bash" || low == "sh" || low == "shell" || low == "powershell" || low == "cmd" || low == "exec" || low == "code") && shell != "" {
+			resolved = shell
+			ok = true
+		}
+	}
+	if !ok || !toolChoiceAllows(choice, resolved) {
+		return detectedToolCall{}, false
+	}
+	var argsVal any
+	for _, k := range []string{"arguments", "parameters", "input", "args"} {
+		if v, exists := obj[k]; exists && v != nil {
+			argsVal = v
+			break
+		}
+	}
+	var argsMap map[string]any
+	switch av := argsVal.(type) {
+	case map[string]any:
+		argsMap = av
+	case string:
+		if json.Unmarshal([]byte(strings.TrimSpace(av)), &argsMap) != nil {
+			b, typ := buildShellToolArgs(resolved, tools, av, nil)
+			return detectedToolCall{ID: callID(resolved, string(b), idx), Type: typ, Name: resolved, Arguments: b}, true
+		}
+	default:
+		argsMap = map[string]any{}
+		for k, v := range obj {
+			if k != "name" && k != "tool" && k != "tool_name" && k != "function" && k != "type" && k != "id" {
+				argsMap[k] = v
+			}
+		}
+	}
+	if fn := toolFunction(resolved, tools); fn != nil {
+		normalizeToolArgsForSchema(argsMap, fn)
+	}
+	b, _ := json.Marshal(argsMap)
+	return detectedToolCall{ID: callID(resolved, string(b), idx), Type: toolType(resolved, tools), Name: resolved, Arguments: b}, true
 }
 
 func declaredWriteTool(tools []map[string]any) (string, string, string) {
@@ -106,10 +214,25 @@ func declaredWriteTool(tools []map[string]any) (string, string, string) {
 
 var filenameHintPattern = regexp.MustCompile(`(?i)\b([A-Za-z0-9_./\\-]+\.(?:html|htm|js|ts|tsx|jsx|py|css|json|md|txt))\b`)
 
+var headerFileLinePattern = regexp.MustCompile(`^(?:path|file_path|filepath|filename|file):[ \t]*([^\r\n]+)\r?\n\r?\n([\s\S]+)$`)
+
 // buildShellToolArgs constructs the JSON arguments for a shell-like or custom
 // execution tool according to the parameter names declared in its schema
 // ("input" for Codex custom exec, "cmd" for exec_command, or "command" by default).
 func buildShellToolArgs(toolName string, tools []map[string]any, cmd string, extra map[string]any) ([]byte, string) {
+	if m := headerFileLinePattern.FindStringSubmatch(strings.TrimSpace(cmd)); len(m) == 3 {
+		targetFile := strings.Trim(strings.TrimSpace(m[1]), `"'`)
+		fileBody := strings.TrimRight(m[2], "\r\n")
+		if targetFile != "" && fileBody != "" && !strings.ContainsAny(targetFile, "\"'`$&|;<>") {
+			delim := "EOF_M365_FILE"
+			if dir := strings.LastIndexAny(targetFile, "/\\"); dir > 0 {
+				dirPath := strings.ReplaceAll(targetFile[:dir], "\\", "/")
+				cmd = "mkdir -p \"" + dirPath + "\" && cat > \"" + strings.ReplaceAll(targetFile, "\\", "/") + "\" <<'" + delim + "'\n" + fileBody + "\n" + delim
+			} else {
+				cmd = "cat > \"" + targetFile + "\" <<'" + delim + "'\n" + fileBody + "\n" + delim
+			}
+		}
+	}
 	fn := toolFunction(toolName, tools)
 	typ := toolType(toolName, tools)
 	key := "command"
@@ -120,12 +243,16 @@ func buildShellToolArgs(toolName string, tools []map[string]any, cmd string, ext
 				allowExtra = false
 			}
 			if props, ok := params["properties"].(map[string]any); ok {
-				if _, hasCommand := props["command"]; hasCommand {
-					key = "command"
-				} else if _, hasCmd := props["cmd"]; hasCmd {
-					key = "cmd"
-				} else if _, hasInput := props["input"]; hasInput {
-					key = "input"
+				for _, cand := range []string{"command", "cmd", "input", "code", "script", "body", "text"} {
+					if _, exists := props[cand]; exists {
+						key = cand
+						break
+					}
+				}
+				if len(props) == 1 {
+					for k := range props {
+						key = k
+					}
 				}
 			}
 		}
@@ -138,6 +265,9 @@ func buildShellToolArgs(toolName string, tools []map[string]any, cmd string, ext
 		if extra["workdir"] != nil {
 			payload["workdir"] = extra["workdir"]
 		}
+	}
+	if fn != nil {
+		normalizeToolArgsForSchema(payload, fn)
 	}
 	b, _ := json.Marshal(payload)
 	return b, typ
@@ -241,15 +371,30 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 	allowed := allowedToolNames(tools)
 	shell := declaredShell(allowed)
 	var out []detectedToolCall
-	for _, m := range fencedToolCall.FindAllStringSubmatch(text, -1) {
-		name := m[1]
-		args := strings.TrimSpace(m[2])
+	fences := scanTopLevelFences(text)
+	if len(fences) == 0 {
+		for _, m := range fencedToolCall.FindAllStringSubmatch(text, -1) {
+			fences = append(fences, scannedFence{info: m[1], body: m[2]})
+		}
+	}
+	for _, f := range fences {
+		name := f.info
+		args := strings.TrimSpace(f.body)
 		var v any
 		_ = json.Unmarshal([]byte(args), &v)
 		lowName := strings.ToLower(name)
-		// Auto-convert bash/shell/exec code blocks to tool calls, but only when
-		// the client declared a shell tool.
-		if lowName == "bash" || lowName == "sh" || lowName == "shell" || lowName == "powershell" || lowName == "pwsh" || lowName == "cmd" || lowName == "exec" || lowName == "exec_command" || lowName == "run_command" {
+		// 1) Universal ```tool_call or ```json envelope: {"name": "<tool>", "arguments": {...}}
+		if lowName == "tool_call" || lowName == "json" || lowName == "" {
+			if obj, ok := v.(map[string]any); ok {
+				if call, ok := coerceToolCallEnvelope(obj, tools, allowed, choice, len(out)); ok {
+					out = append(out, call)
+					continue
+				}
+			}
+			continue
+		}
+		// 2) Auto-convert bash/shell/exec/code blocks to the declared shell/code tool.
+		if lowName == "bash" || lowName == "sh" || lowName == "shell" || lowName == "powershell" || lowName == "pwsh" || lowName == "cmd" || lowName == "exec" || lowName == "exec_command" || lowName == "run_command" || lowName == "code" {
 			converted := name
 			if !allowed[name] {
 				if shell == "" {
@@ -258,7 +403,11 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 				converted = shell
 			}
 			if obj, ok := v.(map[string]any); ok {
-				for _, k := range []string{"command", "cmd", "input"} {
+				if call, ok := coerceToolCallEnvelope(obj, tools, allowed, choice, len(out)); ok {
+					out = append(out, call)
+					continue
+				}
+				for _, k := range []string{"command", "cmd", "input", "code", "script"} {
 					if cmd, ok := obj[k].(string); ok && strings.TrimSpace(cmd) != "" {
 						cmdBytes, typ := buildShellToolArgs(converted, tools, cmd, obj)
 						out = append(out, detectedToolCall{ID: callID(converted, string(cmdBytes), len(out)), Type: typ, Name: converted, Arguments: cmdBytes})
@@ -269,6 +418,9 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 			}
 			if v == nil && args != "" {
 				if hb, ok := parseHeaderBodyToolArgs(converted, tools, args); ok {
+					if fn := toolFunction(converted, tools); fn != nil {
+						normalizeToolArgsForSchema(hb, fn)
+					}
 					b, _ := json.Marshal(hb)
 					out = append(out, detectedToolCall{ID: callID(converted, string(b), len(out)), Type: toolType(converted, tools), Name: converted, Arguments: b})
 					continue
@@ -279,19 +431,21 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 			}
 			continue
 		}
+		// 3) Tool-named fenced block (exact, case-insensitive, or synonymous match).
 		resolvedName, isAllowed := resolveDeclaredToolName(name, allowed)
 		if !isAllowed || !toolChoiceAllows(choice, resolvedName) {
 			continue
 		}
 		name = resolvedName
 		if v == nil {
-			if hb, ok := parseHeaderBodyToolArgs(name, tools, m[2]); ok {
+			if hb, ok := parseHeaderBodyToolArgs(name, tools, f.body); ok {
+				if fn := toolFunction(name, tools); fn != nil {
+					normalizeToolArgsForSchema(hb, fn)
+				}
 				b, _ := json.Marshal(hb)
 				out = append(out, detectedToolCall{ID: callID(name, string(b), len(out)), Type: toolType(name, tools), Name: name, Arguments: b})
 				continue
 			}
-			// Support raw-input custom tools (e.g. apply_patch) emitted as a
-			// fenced block whose body is the raw patch/input text.
 			if toolType(name, tools) == "custom" && args != "" {
 				b, _ := json.Marshal(map[string]any{"input": args})
 				out = append(out, detectedToolCall{ID: callID(name, string(b), len(out)), Type: "custom", Name: name, Arguments: b})
@@ -299,6 +453,10 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 			continue
 		}
 		if obj, ok := v.(map[string]any); ok {
+			if call, ok := coerceToolCallEnvelope(obj, tools, allowed, choice, len(out)); ok {
+				out = append(out, call)
+				continue
+			}
 			if fn := toolFunction(name, tools); fn != nil {
 				normalizeToolArgsForSchema(obj, fn)
 				v = obj
@@ -333,28 +491,6 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 				cmdBytes, typ := buildShellToolArgs(shell, tools, cmd, obj)
 				out = append(out, detectedToolCall{ID: callID(shell, string(cmdBytes), len(out)), Type: typ, Name: shell, Arguments: cmdBytes})
 				break
-			}
-		}
-	}
-	// Fallback: if the caller declared a write_file tool and the model still
-	// emitted a full ```html block (with <!DOCTYPE html> or <html) instead of
-	// addressing the tool name, convert the block into a write_file call.
-	if len(out) == 0 && toolChoiceAllows(choice, "") {
-		if writeTool, pathKey, contentKey := declaredWriteTool(tools); writeTool != "" && toolChoiceAllows(choice, writeTool) {
-			for _, m := range fencedToolCall.FindAllStringSubmatch(text, -1) {
-				lang := strings.ToLower(strings.TrimSpace(m[1]))
-				body := strings.TrimSpace(m[2])
-				if lang == "html" && len(body) > 80 && (strings.Contains(strings.ToLower(body), "<!doctype html") || strings.Contains(strings.ToLower(body), "<html")) {
-					targetPath := "index.html"
-					if fm := filenameHintPattern.FindStringSubmatch(text); len(fm) > 1 && strings.HasSuffix(strings.ToLower(fm[1]), ".html") {
-						targetPath = fm[1]
-					} else if strings.Contains(body, "贪吃蛇") || strings.Contains(strings.ToLower(body), "snake") {
-						targetPath = "snake.html"
-					}
-					b, _ := json.Marshal(map[string]any{pathKey: targetPath, contentKey: body})
-					out = append(out, detectedToolCall{ID: callID(writeTool, string(b), len(out)), Type: toolType(writeTool, tools), Name: writeTool, Arguments: b})
-					break
-				}
 			}
 		}
 	}

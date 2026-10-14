@@ -63,8 +63,12 @@ func normalizeToolArgsForSchema(args map[string]any, fn map[string]any) bool {
 	}
 	changed := false
 	aliasGroups := [][]string{
-		{"input", "command", "cmd", "patch", "patchText"},
-		{"file_path", "path", "filePath", "filepath"},
+		{"input", "command", "cmd", "code", "script", "patch", "patchText"},
+		{"file_path", "path", "filePath", "filepath", "filename", "file", "target_file"},
+		{"content", "contents", "text", "body", "data"},
+		{"old_string", "old_str", "old", "search", "target"},
+		{"new_string", "new_str", "new", "replace", "replacement"},
+		{"skill", "skill_name", "name"},
 	}
 	for _, group := range aliasGroups {
 		var targetKey string
@@ -94,9 +98,23 @@ func normalizeToolArgsForSchema(args map[string]any, fn map[string]any) bool {
 			}
 		}
 	}
+	// Fill non-semantic required metadata fields (such as "description" on
+	// Bash/shell tools) when the primary action argument is present, so a valid
+	// command call is not discarded over an omitted description.
+	if reqList, ok := params["required"].([]any); ok {
+		for _, rawReq := range reqList {
+			reqKey, _ := rawReq.(string)
+			if strings.EqualFold(reqKey, "description") {
+				if _, exists := args[reqKey]; !exists && len(args) > 0 {
+					args[reqKey] = "Execute tool action"
+					changed = true
+				}
+			}
+		}
+	}
 	if ap, ok := params["additionalProperties"].(bool); ok && !ap {
-		for k, v := range args {
-			if _, declared := props[k]; !declared && v == nil {
+		for k := range args {
+			if _, declared := props[k]; !declared {
 				delete(args, k)
 				changed = true
 			}

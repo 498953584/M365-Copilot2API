@@ -78,9 +78,9 @@ func toolProtocolPrompt(text string, tools []Tool, choice any, hasPlugins bool) 
 		return text
 	}
 	return fmt.Sprintf(`Formatting specification for this conversation:
-1. Do not invoke your built-in Python / code interpreter / sandbox environment.
-2. Whenever the user asks to create, build, make, or modify a file, webpage, game, or script (even a brief prompt like "做一个贪吃蛇游戏"), or to inspect files / run a command, you MUST emit the result inside a fenced block whose info-string is the exact tool name from <tools> below (never a plain `+"`"+`html`+"`"+` or `+"`"+`js`+"`"+` block).
-3. Format the block either as shown in the <tools> template (header lines "key: value", a blank line, then the full file/command content) or as a JSON object matching the schema. Write one short sentence before the block, and do not add disclaimers about local machines or tool access.
+1. Avoid invoking the built-in Python / code interpreter / sandbox environment.
+2. Whenever the request asks to create, build, make, or modify a file, webpage, game, or script, or to inspect files / run a command, place the output inside a fenced block whose info-string is the exact tool name from <tools> below (or a tool_call JSON block), rather than a plain html/js code block.
+3. Format the block either as shown in the <tools> template (header lines "key: value", a blank line, then the full file/command content) or as a JSON object matching the schema, preceded by one short sentence.
 
 <tools>
 %s

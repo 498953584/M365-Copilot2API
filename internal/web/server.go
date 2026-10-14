@@ -2155,11 +2155,11 @@ func normalizeLegacyTools(body *oaiReq) {
 }
 
 func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedger, planningMode string, mcpServerURL string, cfg runtimeSettings, flags chathub.FeatureFlags, locale chathubLocale, disableMemory bool) chathub.Request {
-	if len(ledger.Completed) > 0 || len(ledger.Pending) > 0 {
+	if (len(ledger.Completed) > 0 || len(ledger.Pending) > 0) && !strings.Contains(answerPrompt, "[tool result id=") {
 		answerPrompt += "\n" + ledger.RouterContext()
-	}
-	if len(ledger.Completed) > 0 {
-		answerPrompt += "\nFINAL ANSWER RULE: Report only actions supported by completed tool results. If the goal is not fully verified, state exactly what remains unconfirmed."
+		if len(ledger.Completed) > 0 {
+			answerPrompt += "\nFINAL ANSWER RULE: Report only actions supported by completed tool results. If the goal is not fully verified, state exactly what remains unconfirmed."
+		}
 	}
 	reqScenario, reqLicense := effectiveScenarioAndLicense(body.Model, tone, cfg.Scenario, cfg.LicenseType)
 	req := chathub.Request{Text: answerPrompt, Tone: tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments, LicenseType: reqLicense, Scenario: reqScenario, FeatureFlags: flags, Locale: locale.Locale, Market: locale.Market, TimeZone: locale.TimeZone, TimeZoneOffset: locale.TimeZoneOffset, DeviceOS: locale.DeviceOS, DisableMemory: disableMemory, DisableCodeInterpreter: len(body.Tools) > 0}
@@ -2352,9 +2352,10 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			body.AccountID = firstNonEmpty(body.AccountID, resolved.AccountID)
 			log.Printf("[session-resolver] matched=%s conversation=%s history=%d total=%d", resolved.MatchedBy, resolved.ConversationID, resolved.HistoryLen, len(body.Messages))
 			if resolved.HistoryLen > 0 && resolved.HistoryLen < len(body.Messages) {
-				incPrompt, incAtt := flattenPromptMessages(body.Messages[resolved.HistoryLen:], nil)
+				sliceStart := incrementalSliceStart(body.Messages, resolved.HistoryLen)
+				incPrompt, incAtt := flattenPromptMessages(body.Messages[sliceStart:], nil)
 				incPrompt = strings.TrimSpace(incPrompt)
-				if incPrompt != "" {
+				if incPrompt != "" && hasActionableTurn(incPrompt) {
 					answerPrompt = incPrompt
 					body.Attachments = incAtt
 				}
@@ -2429,9 +2430,10 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		sysHash := systemPromptHash(body.Messages)
 		if cached := s.convCache.Lookup(acc.ID, convCacheModel); cached != nil && cached.SystemPrompt == sysHash {
 			if len(body.Messages) > cached.MessageCount {
-				incPrompt, incAtt := flattenPromptMessages(body.Messages[cached.MessageCount:], nil)
+				sliceStart := incrementalSliceStart(body.Messages, cached.MessageCount)
+				incPrompt, incAtt := flattenPromptMessages(body.Messages[sliceStart:], nil)
 				incPrompt = strings.TrimSpace(incPrompt)
-				if incPrompt != "" {
+				if incPrompt != "" && hasActionableTurn(incPrompt) {
 					body.ConversationID = cached.ConversationID
 					body.SessionID = cached.SessionID
 					answerPrompt = incPrompt
