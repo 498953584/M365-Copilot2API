@@ -142,6 +142,11 @@ var openSettingsStore = sync.OnceValue(func() *settingsStore {
 	if b, e := os.ReadFile(s.path); e == nil {
 		_ = json.Unmarshal(b, &s.v)
 	}
+	// Migrate persisted settings that inherited the broken "native" default from
+	// v0.7.1–v0.7.3 unless M365_TOOL_PLANNING_MODE=native was explicitly set.
+	if s.v.ToolPlanningMode == "" || (s.v.ToolPlanningMode == "native" && !strings.EqualFold(strings.TrimSpace(os.Getenv("M365_TOOL_PLANNING_MODE")), "native")) {
+		s.v.ToolPlanningMode = "router"
+	}
 	if e := validateSettings(s.v); e != nil {
 		log.Printf("[settings] invalid persisted settings: %v", e)
 	}

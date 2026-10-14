@@ -13,7 +13,7 @@ var fencedToolCall = regexp.MustCompile("(?s)```([A-Za-z0-9_-]+)\\s*\\n(.*?)\\n`
 // undeclared bash call on clients that don't support it (issue #12) makes
 // them error out and loop, so conversion only happens for declared tools.
 func declaredShell(allowed map[string]bool) string {
-	for _, n := range []string{"bash", "sh", "shell", "powershell", "cmd"} {
+	for _, n := range []string{"bash", "sh", "shell", "powershell", "cmd", "exec_command", "run_command", "execute_command", "run_shell_command", "exec"} {
 		if allowed[n] {
 			return n
 		}
