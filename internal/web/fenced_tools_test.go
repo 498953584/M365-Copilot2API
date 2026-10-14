@@ -89,6 +89,75 @@ func TestFlattenPromptMessagesMovesTrailingHarnessRemindersToSystem(t *testing.T
 	}
 }
 
+// A code-execution continuation turn must not lose the user request that owns
+// the tool result: the harness sends [user task][assistant tool_call][tool result
+// + reminders], and slicing from the stored history length alone leaves the
+// upstream model with an orphan result, which it answers by reciting the
+// formatting spec instead of finishing the task.
+func TestIncrementalSliceKeepsOwningUserTaskForToolResult(t *testing.T) {
+	msgs := []oaiMsg{
+		{Role: "user", Content: "做一个贪吃蛇游戏"},
+		{Role: "assistant", ToolCalls: []map[string]any{{"id": "call_1", "type": "function", "function": map[string]any{"name": "code", "arguments": "{\"code\":\"mkdir -p demo\"}"}}}},
+		{Role: "tool", ToolCallID: "call_1", Content: "Error: code run failed (worker-exit): SetNamedSecurityInfoW failed (Win32 5): grantWrite(D:\\backup\\snake)"},
+		{Role: "user", Content: "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\nCurrent DSH file policy: workspace-write."},
+	}
+	// historyLen=2 records the cloud conversation that held turn 1 only.
+	if start := incrementalSliceStart(msgs, 2); start != 0 {
+		t.Fatalf("incrementalSliceStart=%d, want 0 so the model still sees the Snake game request", start)
+	}
+	flat, _ := flattenPromptMessages(msgs, nil)
+	if !strings.Contains(flat, "做一个贪吃蛇游戏") {
+		t.Fatalf("flattened continuation lost the user task:\n%s", flat)
+	}
+	if !strings.Contains(flat, "[tool result id=call_1]") {
+		t.Fatalf("flattened continuation lost the tool result:\n%s", flat)
+	}
+	if !strings.Contains(flat, "[continuation]") {
+		t.Fatalf("flattened continuation is missing the continuation prompt:\n%s", flat)
+	}
+}
+
+// A fresh user turn in the tail is self-contained: the cloud conversation
+// already carries the prior turns, so the slice must not re-send them.
+func TestIncrementalSliceKeepsFreshUserTurnAtHistoryLength(t *testing.T) {
+	msgs := []oaiMsg{
+		{Role: "user", Content: "第一轮问题"},
+		{Role: "assistant", Content: "第一轮回答"},
+		{Role: "user", Content: "第二轮问题"},
+	}
+	if start := incrementalSliceStart(msgs, 2); start != 2 {
+		t.Fatalf("incrementalSliceStart=%d, want 2 for a fresh user turn", start)
+	}
+}
+
+// ```typescript blocks are language samples, not tool calls. Routing a stub such
+// as `return 'Create a basic Snake game implementation in the workspace';` to
+// the executor ran a no-op command, so the harness reported a file that was
+// never created.
+func TestFencedLanguageStubIsNotAToolCall(t *testing.T) {
+	tools := []map[string]any{{
+		"type": "function",
+		"function": map[string]any{
+			"name": "code",
+			"parameters": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"code": map[string]any{"type": "string"}},
+				"required":   []any{"code"},
+			},
+		},
+	}}
+	stub := "下面是一个完整的单文件 HTML 贪吃蛇游戏。\n\n```typescript\nreturn 'Create a basic Snake game implementation in the workspace';\n```"
+	if calls := fencedToolCalls(stub, tools, "auto"); len(calls) != 0 {
+		t.Fatalf("language stub must not become a tool call, got %+v", calls)
+	}
+	// A real command body in the same language tag still converts.
+	real := "```typescript\nimport fs from 'node:fs'\nfs.writeFileSync('index.html', '<html>hi</html>')\n```"
+	calls := fencedToolCalls(real, tools, "auto")
+	if len(calls) != 1 || calls[0].Name != "code" {
+		t.Fatalf("real command body should convert to the declared executor, got %+v", calls)
+	}
+}
+
 func TestFencedNestedCodeBlocksAndToolCallJSONEnvelope(t *testing.T) {
 	tools := []map[string]any{
 		{

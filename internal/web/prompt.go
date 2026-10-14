@@ -76,27 +76,44 @@ func extractHarnessContextFromUser(txt string) (cleanUser string, extractedSyste
 // slice can land on trailing reminder-only messages and cut off the actual
 // user task or tool results. Walking back to include the latest real user task
 // guarantees the model always sees the active task and all subsequent tool turns.
+//
+// A tool-result continuation is the case that matters most: the tail holds only
+// the executed call's result (plus harness reminders), so sending messages[historyLen:]
+// alone leaves the upstream model with a result it cannot attribute to anything
+// — it answers the formatting spec instead of the task. The slice therefore
+// always reaches back to the real user request that owns those tool turns.
 func incrementalSliceStart(messages []oaiMsg, historyLen int) int {
 	if historyLen <= 0 || historyLen >= len(messages) {
 		return historyLen
 	}
-	// If the incremental tail already contains a tool result or a real user
-	// message, keep historyLen as-is so prior turns are not re-sent.
+	// A fresh user turn in the tail is self-contained: the cloud conversation
+	// already carries everything before it, so keep historyLen.
 	for i := historyLen; i < len(messages); i++ {
 		role := strings.ToLower(strings.TrimSpace(messages[i].Role))
-		if role == "tool" {
+		if role != "user" && role != "" {
+			continue
+		}
+		txt, _ := parseContent(messages[i].Content)
+		cleanTxt, _ := extractHarnessContextFromUser(txt)
+		if cleanTxt != "" {
 			return historyLen
 		}
-		if role == "user" || role == "" {
-			txt, _ := parseContent(messages[i].Content)
-			cleanTxt, _ := extractHarnessContextFromUser(txt)
-			if cleanTxt != "" {
-				return historyLen
-			}
+	}
+	// Otherwise the tail is tool results and/or harness reminders. Walk back to
+	// the most recent real user request so the model sees what it is finishing.
+	for i := historyLen - 1; i >= 0; i-- {
+		role := strings.ToLower(strings.TrimSpace(messages[i].Role))
+		if role != "user" && role != "" {
+			continue
+		}
+		txt, _ := parseContent(messages[i].Content)
+		cleanTxt, _ := extractHarnessContextFromUser(txt)
+		if cleanTxt != "" {
+			return i
 		}
 	}
-	// Otherwise the tail only has harness reminder/context messages; walk back
-	// to include the most recent tool result or real user task.
+	// No real user turn exists above the tool results (an assistant-only
+	// continuation); include the whole tool block.
 	for i := historyLen - 1; i >= 0; i-- {
 		role := strings.ToLower(strings.TrimSpace(messages[i].Role))
 		if role == "tool" {
@@ -105,12 +122,8 @@ func incrementalSliceStart(messages []oaiMsg, historyLen int) int {
 			}
 			return i
 		}
-		if role == "user" || role == "" {
-			txt, _ := parseContent(messages[i].Content)
-			cleanTxt, _ := extractHarnessContextFromUser(txt)
-			if cleanTxt != "" {
-				return i
-			}
+		if role == "assistant" && len(messages[i].ToolCalls) > 0 {
+			return i
 		}
 	}
 	return historyLen

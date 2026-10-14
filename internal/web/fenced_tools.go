@@ -28,6 +28,71 @@ func declaredShell(allowed map[string]bool) string {
 	return ""
 }
 
+var shellLikeInfoStrings = map[string]bool{
+	"bash": true, "sh": true, "shell": true, "powershell": true, "pwsh": true,
+	"cmd": true, "exec": true, "exec_command": true, "run_command": true,
+	"code": true, "python": true, "node": true, "javascript": true, "js": true,
+	"typescript": true, "ts": true, "tsx": true, "jsx": true,
+}
+
+// isShellLikeInfoString reports whether a fenced-block info string names an
+// executor or a runtime language that could act as a command body. Language tags
+// (python/typescript/...) are only routed to the executor tool when the caller
+// declared one, so they are treated as shell-like here and gated by name later.
+func isShellLikeInfoString(lowName string) bool {
+	return shellLikeInfoStrings[lowName]
+}
+
+// isDeclaredExecutorName reports whether a fence info string is the caller's
+// declared executor name itself (bash, code, exec, powershell, ...), as opposed
+// to a language tag that merely resembles one. Case variants match; a language
+// tag such as "typescript" or "python" never matches.
+func isDeclaredExecutorName(name string, allowed map[string]bool) bool {
+	if declaredShell(allowed) == "" {
+		return false
+	}
+	if allowed[name] && declaredShell(map[string]bool{name: true}) != "" {
+		return true
+	}
+	for declared := range allowed {
+		if strings.EqualFold(declared, name) && declaredShell(map[string]bool{declared: true}) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// looksLikeCommandBody reports whether a fenced block body is a real command
+// (writes a file, runs a program, resolves a path) rather than a stub such as
+// `return 'Create a basic Snake game implementation in the workspace';`.
+func looksLikeCommandBody(body string) bool {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return false
+	}
+	if len(body) < 8 {
+		return false
+	}
+	// A JSON object is always a candidate tool envelope.
+	if strings.HasPrefix(body, "{") {
+		return true
+	}
+	commandMarkers := []string{
+		"cat >", "cat >>", "echo ", "printf ", "mkdir", "touch ",
+		"cd ", "ls ", "pwd", "node ", "python", "npm ", "pip ",
+		"curl", "wget", "git ", "tee ", "set -", "export ", "install ",
+		"writefile", "fs.write", "write_file", "save(", "open(",
+		">", "|", "&&",
+	}
+	for _, marker := range commandMarkers {
+		if strings.Contains(body, marker) {
+			return true
+		}
+	}
+	// Multi-line code is usually a real body; single-line code rarely is.
+	return strings.Contains(body, "\n")
+}
+
 // resolveDeclaredToolName maps a model-emitted fence info-string (such as
 // "write_file", "write", "read_file", "edit_file", or case variants like
 // "write" vs "Write") to the exact tool name declared by the client.
@@ -394,9 +459,23 @@ func fencedToolCalls(text string, tools []map[string]any, choice any) []detected
 			continue
 		}
 		// 2) Auto-convert bash/shell/exec/code blocks to the declared shell/code tool.
-		if lowName == "bash" || lowName == "sh" || lowName == "shell" || lowName == "powershell" || lowName == "pwsh" || lowName == "cmd" || lowName == "exec" || lowName == "exec_command" || lowName == "run_command" || lowName == "code" {
+		if isShellLikeInfoString(lowName) {
+			// A language-tagged block (```typescript, ```python, ```javascript, ...)
+			// is an ordinary code sample, not a tool call: the model often answers a
+			// build request with a stub such as `return 'Create a basic Snake game'`.
+			// Converting those runs a no-op command and the harness reports a file
+			// that was never created, so only a block that the model wrote as the
+			// tool name (exact or unambiguous executor alias), or one carrying a real
+			// command body, is converted.
+			namedExecutor := allowed[name]
+			if !namedExecutor {
+				namedExecutor = isDeclaredExecutorName(name, allowed)
+			}
+			if !namedExecutor && !looksLikeCommandBody(args) {
+				continue
+			}
 			converted := name
-			if !allowed[name] {
+			if !namedExecutor {
 				if shell == "" {
 					continue
 				}
