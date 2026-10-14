@@ -300,6 +300,55 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 		usageOutput += call.Name + call.Args
 	}
 	estimate := estimateResponsesUsage(model, o.Messages, o.Tools, o.ToolChoice, usageOutput)
+	// Persist the streamed response node so a follow-up request carrying
+	// previous_response_id can resolve its parent history and pending tool calls.
+	tenant := tenantFromRequest(r)
+	if tenant == "" {
+		if prefix := extractAPIKey(r); prefix != "" {
+			h := sha256.Sum256([]byte(prefix))
+			tenant = hex.EncodeToString(h[:])
+		} else {
+			tenant = "anonymous"
+		}
+	}
+	sessionID := responseSessionID(r)
+	nsKey := responseNamespace(tenant, sessionID)
+	stored := append([]oaiMsg(nil), o.Messages...)
+	var storedToolCalls []map[string]any
+	if len(calls) > 0 {
+		keys := make([]int, 0, len(calls))
+		for k := range calls {
+			keys = append(keys, k)
+		}
+		sort.Ints(keys)
+		for _, k := range keys {
+			st := calls[k]
+			if st == nil {
+				continue
+			}
+			storedToolCalls = append(storedToolCalls, map[string]any{
+				"id":   st.ID,
+				"type": st.Type,
+				"function": map[string]any{
+					"name":      st.Name,
+					"arguments": st.Args,
+				},
+			})
+		}
+		stored = append(stored, oaiMsg{Role: "assistant", ToolCalls: storedToolCalls})
+	} else if text.Len() > 0 {
+		stored = append(stored, oaiMsg{Role: "assistant", Content: text.String()})
+	}
+	toolCallsMap := buildRespToolCallsMap(storedToolCalls)
+	s.responseMu.Lock()
+	bucket := s.responseMessages[nsKey]
+	if bucket == nil {
+		bucket = map[string]*RespNode{}
+		s.responseMessages[nsKey] = bucket
+	}
+	bucket[id] = &RespNode{At: time.Now(), Messages: stored, ToolCalls: toolCallsMap, Version: 1, Consumed: false, Tenant: tenant, SessionID: sessionID}
+	s.responseMu.Unlock()
+
 	resp := map[string]any{"id": id, "object": "response", "created_at": created, "status": "completed", "model": model, "output": output, "usage": estimate.Values, "m365": localUsageMetadata(estimate.Source)}
 	emit("response.completed", map[string]any{"type": "response.completed", "response": resp})
 }

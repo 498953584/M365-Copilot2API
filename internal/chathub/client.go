@@ -1653,10 +1653,12 @@ func parseSuggestedResponse(m map[string]any) SuggestedResponse {
 
 var (
 	citeOpen  = string([]rune{0xE200}) + "cite" + string([]rune{0xE202})
+	citeEmpty = string([]rune{0xE200}) + "cite" + string([]rune{0xE201})
 	citeClose = string([]rune{0xE201})
 )
 
 func StripCitationMarkers(text string, refs map[string]Reference) (string, []string) {
+	text = strings.ReplaceAll(text, citeEmpty, "")
 	if !strings.Contains(text, citeOpen) {
 		return text, nil
 	}

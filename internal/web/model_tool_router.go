@@ -14,6 +14,7 @@ func modelToolRouterPrompt(prompt string, tools []map[string]any, choice any) st
 - Only use tools from the available list above
 - Validate all arguments against the tool's schema
 - Do not invent tools that are not in the list
+- When the user asks you to implement, modify, enhance, fix, create, or inspect code/files (e.g. "去增强吧", "去干活", "去改代码", "go implement it"), you MUST emit a CALL_TOOL: line to inspect or modify the target files rather than returning NO_TOOL_NEEDED
 - The caller's local environment executes the tool; do NOT run any cloud Python/bash sandbox or /mnt/data yourself, and never refuse local paths
 - Output ONLY the CALL_TOOL: ... line(s) or NO_TOOL_NEEDED without extra explanation`
 	// Multi-turn: completed tool evidence (tool[...], tool_calls:) was already
