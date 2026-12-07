@@ -73,6 +73,8 @@ func upstreamError(err error) string {
 		return "upstream websocket handshake failed (WS_HANDSHAKE)"
 	case CategoryQuota429:
 		return "upstream is rate limiting this account"
+	case CategoryDailyChatLimit:
+		return "upstream daily chat limit reached; try again tomorrow"
 	case CategoryRetryable422:
 		return "upstream rejected the request as retryable"
 	case CategoryOverload503:
@@ -184,6 +186,10 @@ func writeUpstreamErrorWithAccount(w http.ResponseWriter, err error, accountID s
 			writeOpenAIError(w, status, "image_limit_error", "image generation daily limit reached; try again tomorrow")
 			return
 		}
+		if errors.Is(err, chathub.ErrDailyChatLimit) {
+			writeOpenAIError(w, status, "rate_limit_error", "daily chat limit reached; try again tomorrow")
+			return
+		}
 		writeOpenAIError(w, status, "rate_limit_error", "upstream is rate limiting; try again shortly")
 		return
 	}
@@ -220,7 +226,7 @@ func IsRetryable(err error) bool {
 	}
 	cat := ClassifyError(err)
 	switch cat {
-	case CategoryQuota429, CategoryOverload503, CategoryRetryable422,
+	case CategoryQuota429, CategoryDailyChatLimit, CategoryOverload503, CategoryRetryable422,
 		CategorySOCKS5, CategoryDNS, CategoryTCP, CategoryTLS,
 		CategoryWSHandshake, CategoryWSReadTimeout, CategoryWSWriteTimeout, CategoryUpstreamStructured,
 		CategoryGlobalUnavailable:
@@ -265,6 +271,10 @@ func writeUpstreamError(w http.ResponseWriter, err error) {
 		}
 		if errors.Is(err, chathub.ErrImageLimit) {
 			writeOpenAIError(w, status, "image_limit_error", "image generation daily limit reached; try again tomorrow")
+			return
+		}
+		if errors.Is(err, chathub.ErrDailyChatLimit) {
+			writeOpenAIError(w, status, "rate_limit_error", "daily chat limit reached; try again tomorrow")
 			return
 		}
 		writeOpenAIError(w, status, "rate_limit_error", "upstream is rate limiting; try again shortly")

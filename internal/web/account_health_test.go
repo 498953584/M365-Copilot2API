@@ -285,6 +285,20 @@ func TestWriteUpstreamErrorHeaders(t *testing.T) {
 	}
 }
 
+func TestDailyChatLimitResponseUsesNextDayHint(t *testing.T) {
+	w := httptest.NewRecorder()
+	writeUpstreamError(w, chathub.ErrDailyChatLimit)
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("status=%d want 429", w.Code)
+	}
+	if got := w.Header().Get("Retry-After"); got == "" {
+		t.Fatal("daily chat limit response must include Retry-After")
+	}
+	if !strings.Contains(w.Body.String(), "try again tomorrow") {
+		t.Fatalf("response body should preserve the daily reset hint: %q", w.Body.String())
+	}
+}
+
 func TestResolveAccountSkipsUnhealthy(t *testing.T) {
 	store := testAccountFiles(t)
 	s := &Server{tokens: store, accountPool: newAccountHealth()}
@@ -433,5 +447,75 @@ func TestErrRateLimitNoticeTriggersMarkFailure(t *testing.T) {
 	h.MarkFailure(id, chathub.ErrRateLimitNotice, 15*time.Minute)
 	if h.Available(id) {
 		t.Fatal("ErrRateLimitNotice must put account in cooldown")
+	}
+}
+
+func TestDailyChatLimitRetryAfterTracksUTCReset(t *testing.T) {
+	before := time.Now()
+	retryAfter := time.Duration(RetryAfterSeconds(chathub.ErrDailyChatLimit)) * time.Second
+	after := time.Now()
+	valid := false
+	for _, deadline := range []time.Time{nextUTCMidnight(before), nextUTCMidnight(after)} {
+		remaining := deadline.Sub(after)
+		if retryAfter > 0 && retryAfter >= remaining-time.Second && retryAfter <= remaining+time.Second {
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		t.Fatalf("RetryAfter=%s, want approximately the time until next UTC midnight", retryAfter)
+	}
+}
+
+func TestNextUTCMidnight(t *testing.T) {
+	cases := []struct {
+		name string
+		now  time.Time
+		want time.Time
+	}{
+		{"before midnight", time.Date(2026, time.December, 7, 23, 59, 59, 0, time.UTC), time.Date(2026, time.December, 8, 0, 0, 0, 0, time.UTC)},
+		{"month rollover", time.Date(2026, time.January, 31, 12, 0, 0, 0, time.UTC), time.Date(2026, time.February, 1, 0, 0, 0, 0, time.UTC)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nextUTCMidnight(tc.now); !got.Equal(tc.want) {
+				t.Fatalf("nextUTCMidnight(%s) = %s, want %s", tc.now, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDailyChatLimitTriggersNextDayCooldown(t *testing.T) {
+	h := newAccountHealth()
+	const id = "acct-daily-limit"
+
+	if !IsRateLimited(chathub.ErrDailyChatLimit) || upstreamStatus(chathub.ErrDailyChatLimit) != http.StatusTooManyRequests {
+		t.Fatal("daily chat limit must be exposed as HTTP 429")
+	}
+	if got := ClassifyError(chathub.ErrDailyChatLimit); got != CategoryDailyChatLimit {
+		t.Fatalf("ClassifyError(ErrDailyChatLimit) = %q, want %q", got, CategoryDailyChatLimit)
+	}
+	if !IsFailoverRetriable(chathub.ErrDailyChatLimit) {
+		t.Fatal("daily chat limit must allow failover to another account")
+	}
+	if !IsRetryable(chathub.ErrDailyChatLimit) {
+		t.Fatal("daily chat limit must be classified as retryable")
+	}
+
+	before := time.Now()
+	h.MarkFailure(id, chathub.ErrDailyChatLimit, 15*time.Minute)
+	if h.Available(id) {
+		t.Fatal("daily-limited account must enter cooldown")
+	}
+	if !h.RateLimited(id) {
+		t.Fatal("daily-limited account must be marked rate limited")
+	}
+	until, ok := h.CooldownUntil(id)
+	if !ok {
+		t.Fatal("daily-limited account must have a cooldown deadline")
+	}
+	if !until.Equal(nextUTCMidnight(before)) && !until.Equal(nextUTCMidnight(time.Now())) {
+		t.Fatalf("cooldown until = %s, want next UTC midnight", until)
 	}
 }

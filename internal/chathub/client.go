@@ -27,6 +27,8 @@ import (
 // Callers must independently probe the account before marking it unhealthy.
 var ErrRateLimitNotice = errors.New("upstream rate-limit notice")
 
+var ErrDailyChatLimit = errors.New("upstream daily chat limit reached")
+
 var ErrEmptyCompletion = errors.New("upstream returned empty completion; tone may be unavailable for this tenant")
 
 var ErrImageLimit = errors.New("upstream image generation daily limit reached")
@@ -64,6 +66,11 @@ func IsContentPolicyBlock(text string) bool {
 		}
 	}
 	return false
+}
+
+func isDailyChatLimitNotice(text string) bool {
+	normalized := strings.ToLower(strings.Join(strings.Fields(text), " "))
+	return strings.Contains(normalized, "daily chat limit")
 }
 
 // DialError carries the HTTP status and optional Retry-After from a failed
@@ -635,6 +642,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 			strings.Contains(t, "too many requests") ||
 			strings.Contains(t, "please retry") && strings.Contains(t, "later")
 	}
+	dailyChatLimitDetected := func(text string) bool {
+		return quickGuard(text) && isDailyChatLimitNotice(text)
+	}
 	imageLimitDetected := func(text string) bool {
 		if !quickGuard(text) {
 			return false
@@ -662,6 +672,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		}
 		if chTrace {
 			log.Printf("[trace:emitSnapshot] accepted=%d snapshot=%d", len(snapshots.last), len(snapshot))
+		}
+		if dailyChatLimitDetected(snapshot) {
+			return ErrDailyChatLimit
 		}
 		if imageLimitDetected(snapshot) {
 			return ErrImageLimit
@@ -989,6 +1002,10 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					}
 					if res, ok := item["result"].(map[string]any); ok {
 						rawResult, _ = res["value"].(string)
+						if dailyChatLimitDetected(rawResult) {
+							returnConn = false
+							return Result{}, ErrDailyChatLimit
+						}
 						if imageLimitDetected(rawResult) {
 							returnConn = false
 							return Result{}, ErrImageLimit
@@ -1006,6 +1023,10 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 						}
 						if msg, ok := res["message"].(string); ok {
 							final = msg
+							if dailyChatLimitDetected(final) {
+								returnConn = false
+								return Result{}, ErrDailyChatLimit
+							}
 							if imageLimitDetected(final) {
 								returnConn = false
 								return Result{}, ErrImageLimit

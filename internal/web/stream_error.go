@@ -55,7 +55,9 @@ func streamErrorCode(err error) string {
 // caller should return a real HTTP status instead.
 func sseUpstreamError(r *http.Request, flusher http.Flusher, err error) string {
 	msg := upstreamError(err)
-	if IsRateLimited(err) {
+	if errors.Is(err, chathub.ErrDailyChatLimit) {
+		msg = "daily chat limit reached; try again tomorrow"
+	} else if IsRateLimited(err) {
 		msg = "upstream is rate limiting; try again shortly"
 	}
 	if errors.Is(err, chathub.ErrOffensiveContent) {

@@ -18,6 +18,7 @@ func TestStreamErrorCodeDistinguishesFailures(t *testing.T) {
 		want string
 	}{
 		{"rate limit notice", chathub.ErrRateLimitNotice, "rate_limit_exceeded"},
+		{"daily chat limit", chathub.ErrDailyChatLimit, "rate_limit_exceeded"},
 		{"overloaded", &UpstreamHTTPError{Status: 503}, "upstream_overloaded"},
 		{"read timeout", &chathub.DialError{Kind: "WS_READ_TIMEOUT"}, "upstream_timeout"},
 		{"write timeout", &chathub.DialError{Kind: "WS_WRITE_TIMEOUT"}, "upstream_timeout"},
@@ -54,6 +55,13 @@ func TestSSEUpstreamErrorCarriesTypeAndCode(t *testing.T) {
 	}
 	if !strings.Contains(frame, `"type":"upstream_error"`) {
 		t.Fatalf("frame missing type: %q", frame)
+	}
+}
+
+func TestDailyChatLimitStreamErrorSuggestsTomorrow(t *testing.T) {
+	frame := sseUpstreamError(nil, nil, chathub.ErrDailyChatLimit)
+	if !strings.Contains(frame, "try again tomorrow") {
+		t.Fatalf("daily chat limit error should mention the reset window: %q", frame)
 	}
 }
 

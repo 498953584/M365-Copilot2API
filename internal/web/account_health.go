@@ -18,6 +18,7 @@ type ErrorCategory string
 
 const (
 	CategoryQuota429           ErrorCategory = "QUOTA_429"
+	CategoryDailyChatLimit     ErrorCategory = "DAILY_CHAT_LIMIT"
 	CategoryOverload503        ErrorCategory = "OVERLOAD_503"
 	CategoryAuthExpired401     ErrorCategory = "AUTH_EXPIRED_401"
 	CategoryForbidden403       ErrorCategory = "FORBIDDEN_403"
@@ -59,6 +60,9 @@ func ClassifyError(err error) ErrorCategory {
 	}
 	if errors.Is(err, chathub.ErrRateLimitNotice) {
 		return CategoryQuota429
+	}
+	if errors.Is(err, chathub.ErrDailyChatLimit) {
+		return CategoryDailyChatLimit
 	}
 	if errors.Is(err, chathub.ErrEmptyCompletion) || errors.Is(err, chathub.ErrOffensiveContent) || errors.Is(err, chathub.ErrImageLimit) {
 		return CategoryUpstreamStructured
@@ -200,6 +204,9 @@ func IsRateLimited(err error) bool {
 	if errors.Is(err, chathub.ErrRateLimitNotice) {
 		return true
 	}
+	if errors.Is(err, chathub.ErrDailyChatLimit) {
+		return true
+	}
 	var httpErr *UpstreamHTTPError
 	if errors.As(err, &httpErr) {
 		if httpErr.Status == 429 {
@@ -276,6 +283,13 @@ func IsEmptyCompletion(err error) bool {
 }
 
 func RetryAfterSeconds(err error) int {
+	if errors.Is(err, chathub.ErrDailyChatLimit) {
+		remaining := time.Until(nextUTCMidnight(time.Now()))
+		if remaining <= 0 {
+			return 0
+		}
+		return int((remaining + time.Second - 1) / time.Second)
+	}
 	var httpErr *UpstreamHTTPError
 	if errors.As(err, &httpErr) {
 		return httpErr.RetryAfter
@@ -333,6 +347,8 @@ func CooldownForCategory(cat ErrorCategory, retryAfter int, attempt int) time.Du
 			d = 30 * time.Minute
 		}
 		return d
+	case CategoryDailyChatLimit:
+		return time.Until(nextUTCMidnight(time.Now()))
 	case CategoryOverload503:
 		return 15 * time.Second
 	case CategoryAuthExpired401:
@@ -370,6 +386,11 @@ func CooldownForCategory(cat ErrorCategory, retryAfter int, attempt int) time.Du
 	default:
 		return 15 * time.Second
 	}
+}
+
+func nextUTCMidnight(now time.Time) time.Time {
+	now = now.UTC()
+	return time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
 }
 
 type globalCircuitState struct {
@@ -702,6 +723,15 @@ func (h *accountHealth) MarkFailure(accountID string, err error, window time.Dur
 	if cat == CategoryGlobalUnavailable {
 		h.mu.Lock()
 		h.cooldown[accountID] = time.Now().Add(CooldownForCategory(cat, 0, 1))
+		h.mu.Unlock()
+		return
+	}
+	if cat == CategoryDailyChatLimit {
+		h.mu.Lock()
+		h.limited[accountID] = true
+		delete(h.authFail, accountID)
+		delete(h.authFailReason, accountID)
+		h.cooldown[accountID] = nextUTCMidnight(time.Now())
 		h.mu.Unlock()
 		return
 	}
